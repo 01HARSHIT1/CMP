@@ -1,0 +1,120 @@
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+  background: #121212;
+  color: #f5f5f5;
+}
+
+.container {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 24px;
+}
+
+.status {
+  color: #7bc6ff;
+}
+
+.message {
+  background: #1e1e1e;
+  border: 1px solid #2e2e2e;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.section {
+  margin-top: 24px;
+  padding: 16px;
+  border: 1px solid #2d2d2d;
+  border-radius: 10px;
+  background: #191919;
+}
+
+.form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+input,
+textarea,
+select,
+button {
+  width: 100%;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid #333;
+  background: #111;
+  color: #f5f5f5;
+}
+
+textarea {
+  min-height: 80px;
+}
+
+button {
+  cursor: pointer;
+  background: #2a5cff;
+  border: none;
+  font-weight: 600;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.label {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.grid {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.image-card {
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid #2f2f2f;
+}
+
+.preview {
+  max-width: 420px;
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid #2f2f2f;
+}
+
+.logs {
+  max-height: 180px;
+  overflow: auto;
+  background: #101010;
+  border: 1px solid #333;
+  border-radius: 8px;
+  padding: 10px;
+  white-space: pre-wrap;
+  font-size: 12px;
+}
+
+.selectable-card {
+  border: 1px solid #2f2f2f;
+  border-radius: 10px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.selectable-card.selected {
+  border-color: #2a5cff;
+  box-shadow: 0 0 0 1px #2a5cff inset;
+}

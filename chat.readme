@@ -1,0 +1,533 @@
+# Auto Manga Panel Creator - Current Project Snapshot
+
+Last updated: 2026-04-26
+
+This file is a full handoff/state document for the current codebase and run status so you can plan next work quickly.
+
+---
+
+## 0) 2026-04-26 Live Update (GPU + runtime stabilization)
+
+This section records everything changed and verified in the latest stabilization pass.
+
+### 0.1 Major updates completed
+
+1. **GPU runtime enabled for backend generation**
+   - Backend venv moved to a CUDA-capable torch stack.
+   - Verified torch/device state from backend endpoints and runtime logs.
+   - Current backend reports:
+     - `cuda_available: true`
+     - `device: cuda`
+     - `gpu_name: NVIDIA GeForce RTX 3050 4GB Laptop GPU`
+
+2. **Backend startup dependency issues fixed**
+   - Resolved startup crash caused by missing `controlnet_aux`.
+   - Reinstalled backend dependencies in `backend/.venv` so `uvicorn` can boot reliably.
+
+3. **End-to-end generation path validated**
+   - Backend generated output successfully and saved to:
+     - `backend/storage/outputs/panel_0_fbb4db0e.png`
+   - `/generation-history` returns the generated output path.
+
+4. **Permanent duplicate-process prevention added**
+   - `run_all.ps1` was updated to clean old listeners/processes before launching services.
+   - It now force-cleans stale process listeners on:
+     - `8000` (backend)
+     - `3000` and `3001` (frontend)
+   - It also kills leftover project processes matching:
+     - `uvicorn app.main:app`
+     - `training_worker.py`
+     - `next` / `npm run dev` (project-local)
+   - This is the permanent fix for the repeated duplicate backend/worker issue.
+
+### 0.2 Important runtime note right now
+
+- The system is functional and GPU generation is confirmed.
+- If duplicate processes are still present from runs made **before** the `run_all.ps1` fix, run the startup script once now (see commands below) to normalize into a single clean process set.
+
+### 0.3 Production-ready session checklist (reusable each session)
+
+Run from project root:
+
+```powershell
+cd C:\CodeData\AutoMangaPanelCreator
+powershell -ExecutionPolicy Bypass -File .\run_all.ps1 -WithWorker
+```
+
+Verify backend + GPU:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health
+Invoke-RestMethod http://127.0.0.1:8000/debug/device
+```
+
+Verify frontend:
+
+```powershell
+Invoke-WebRequest http://127.0.0.1:3000 -UseBasicParsing
+```
+
+Quick generation smoke test:
+
+```powershell
+$body = @{
+  prompt = "cinematic manga portrait, clean lineart, detailed shading"
+  mode = "fast"
+  num_images = 1
+} | ConvertTo-Json
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/generate-with-character" -Method Post -ContentType "application/json" -Body $body
+Invoke-RestMethod http://127.0.0.1:8000/generation-history
+```
+
+### 0.4 Current practical performance guidance (RTX 3050 4GB)
+
+- For fast previews:
+  - `mode = fast`, `num_images = 1`
+- For quality output with reasonable runtime:
+  - `mode = custom`
+  - `num_inference_steps = 24..28`
+  - `guidance_scale = 7.0..7.8`
+  - `num_images = 1`
+- For maximum quality:
+  - `mode = quality` (expect slower generation)
+
+---
+
+## 1) Project Goal (what this implementation targets)
+
+Build a full-stack AI system where a user can:
+
+1. Create named characters (example: `Tour`)
+2. Generate images for that character
+3. Store character memory (images + LoRA path + token)
+4. Reuse by name in later prompts (`Tour is fighting an enemy`)
+5. Maintain identity consistency via LoRA
+6. Generate from text + reference image (ControlNet)
+
+Stack in code:
+
+- Backend: Python, PyTorch, Diffusers, FastAPI, SQLAlchemy
+- Models: SDXL + LoRA + ControlNet
+- Frontend: Next.js
+
+---
+
+## 2) Repository structure (actual)
+
+Root:
+
+- `.gitignore`
+- `README.md`
+- `chat.readme` (this file)
+- `backend/`
+- `frontend/`
+
+Backend:
+
+- `backend/main.py`
+- `backend/requirements.txt`
+- `backend/.env.example`
+- `backend/app/config.py`
+- `backend/app/database.py`
+- `backend/app/models.py`
+- `backend/app/schemas.py`
+- `backend/app/main.py`
+- `backend/app/api/routes.py`
+- `backend/app/services/`
+  - `generator_service.py`
+  - `preprocess_service.py`
+  - `character_service.py`
+  - `storage_service.py`
+  - `training_service.py`
+- `backend/training/train_character_lora.py`
+- `backend/storage/` (runtime outputs)
+
+Frontend:
+
+- `frontend/package.json`
+- `frontend/next.config.js`
+- `frontend/pages/index.js`
+- `frontend/pages/_app.js`
+- `frontend/components/ImageGrid.js`
+- `frontend/styles/globals.css`
+
+---
+
+## 3) What is implemented in backend
+
+### 3.1 API routes
+
+Implemented endpoints:
+
+- `GET /health`
+- `GET /characters`
+- `POST /create-character`
+- `GET /training-jobs/{job_id}`
+- `POST /generate-with-character`
+- `POST /generate-with-reference`
+
+### 3.2 Core generation
+
+`backend/app/services/generator_service.py`:
+
+- Loads SDXL base pipeline lazily on first generation call
+- Supports GPU autodetection (`cuda` when available, else CPU)
+- Uses fp16 on CUDA when enabled
+- Optional memory optimization:
+  - CPU offload
+  - xformers (toggle)
+- Multi-image generation with seed variation (`seed + index`)
+- LoRA load/unload per request
+
+### 3.3 ControlNet support
+
+Implemented modes:
+
+- `canny`
+- `openpose`
+- `depth`
+
+Reference preprocessing in `preprocess_service.py`:
+
+- Canny edges via OpenCV
+- OpenPose via `controlnet_aux`
+- Depth via HF transformer pipeline (`Intel/dpt-hybrid-midas`)
+
+### 3.4 Character memory
+
+DB model in `models.py` stores:
+
+- `character_name` (unique)
+- `token` (example `<tour>`)
+- `image_paths` (JSON list)
+- `lora_path` (nullable until training complete)
+- `embedding_vector` (nullable reserved field)
+- timestamps
+
+SQLite DB is created automatically in:
+
+- `backend/storage/characters.db`
+
+### 3.5 Character creation flow
+
+`POST /create-character` flow:
+
+1. Validate duplicate name
+2. Generate 4 images with injected character token
+3. Save selected images into:
+   - `backend/storage/characters/<slug>/`
+4. Insert character row in DB
+5. Launch background LoRA training job
+6. Return image URLs + training job ID
+
+### 3.6 LoRA training flow
+
+Background launcher: `training_service.py`
+
+- Spawns daemon thread
+- Executes trainer script with subprocess:
+  - `training/train_character_lora.py`
+- Output directory:
+  - `backend/storage/lora/characters/<slug>/`
+
+Trainer (`train_character_lora.py`) details:
+
+- Loads SDXL VAE/UNet/text encoders
+- Adds LoRA adapters on UNet attention modules
+- Trains with MSE noise prediction objective
+- Saves LoRA weights via `StableDiffusionXLPipeline.save_lora_weights(...)`
+- Expected output file:
+  - `pytorch_lora_weights.safetensors`
+
+### 3.7 Character reuse flow
+
+`POST /generate-with-character`:
+
+- If `character_name` provided -> direct lookup
+- Else prompt name matching over known characters
+- If found:
+  - inject token into prompt
+  - load character LoRA if present
+- Generate `num_images` outputs (1..8 allowed)
+- Save outputs:
+  - `backend/storage/outputs/panel_*.png`
+
+### 3.8 Reference + text generation flow
+
+`POST /generate-with-reference` (multipart):
+
+Inputs:
+
+- `prompt` (required)
+- `reference_image` file (required)
+- `character_name` optional
+- `control_mode` (`canny|openpose|depth`)
+- `strictness` (ControlNet conditioning scale)
+- `num_images`, `seed`, `guidance_scale`, `num_inference_steps`, `lora_scale`
+
+Flow:
+
+1. Parse and validate image
+2. Build control image (edge/pose/depth)
+3. Resolve optional character and LoRA
+4. Run SDXL ControlNet pipeline
+5. Save generated outputs and control preview
+
+---
+
+## 4) What is implemented in frontend
+
+`frontend/pages/index.js` has 3 working UI sections:
+
+1. **Create Character**
+   - Name + prompt + negative prompt
+   - Calls `POST /create-character`
+   - Displays generated character image grid
+   - Shows training job ID
+
+2. **Generate with Character Memory**
+   - Prompt + optional character name
+   - Calls `POST /generate-with-character`
+   - Displays output panel grid
+
+3. **Generate with Reference + Text**
+   - Prompt + optional character + image upload
+   - Control mode selection (`canny/openpose/depth`)
+   - Strictness slider
+   - Calls `POST /generate-with-reference`
+   - Displays control preview and output images
+
+Frontend API base:
+
+- default: `http://localhost:8000`
+- override with `NEXT_PUBLIC_API_BASE`
+
+---
+
+## 5) Environment and dependency status
+
+### Backend
+
+- venv exists: `backend/.venv`
+- `pip install -r requirements.txt` completed successfully
+- `python -m compileall backend` passed earlier (syntax check)
+
+### Frontend
+
+- `npm install` completed
+- `npm run dev` works
+
+Warnings seen:
+
+- Next.js version warning (`next@14.2.5` deprecation/security note)
+- npm audit reports 2 vulnerabilities
+
+---
+
+## 6) Runtime verification status (confirmed)
+
+Confirmed working from your terminal/screens:
+
+- `Invoke-RestMethod http://127.0.0.1:8000/health` => `ok`
+- `http://localhost:8000/docs` opens and lists all expected endpoints
+- Frontend page loads at `http://localhost:3000`
+
+Important networking note:
+
+- `0.0.0.0` is bind address for server listening, not a browser URL.
+- Use `localhost` or `127.0.0.1` in browser/client.
+
+Expected behavior:
+
+- `GET /` on backend returns 404 (no root route defined). This is normal.
+
+---
+
+## 7) Known warnings/issues (current)
+
+1. `mediapipe` warning appears from `controlnet_aux`:
+   - Not blocking for current endpoints.
+   - Install if you need additional mediapipe-based preprocessors.
+
+2. Next.js package warning:
+   - `next@14.2.5` has security advisory warning in npm output.
+   - Should be upgraded in a planned pass.
+
+3. Heavy model operations not fully benchmarked yet:
+   - First generation may download large model weights and take time.
+   - VRAM/memory behavior on your exact GPU not yet measured in an end-to-end generation test in this chat.
+
+4. LoRA training is background thread based:
+   - Works for local single-process flow.
+   - Not production robust yet (should later move to job queue system).
+
+---
+
+## 8) What is verified vs not yet verified
+
+### Verified now
+
+- Project scaffolding and code wiring
+- FastAPI app startup
+- API docs routing
+- Health endpoint connectivity
+- Frontend app startup and rendering
+- Request wiring from frontend forms to backend endpoints (code-level)
+
+### Not fully executed live yet in this session
+
+- A full successful image generation call producing files (SDXL inference end-to-end)
+- A full character creation call with training job complete state
+- A completed LoRA file written and then reused in generation
+- Full ControlNet image generation with real uploaded reference
+
+These likely work code-wise, but still need runtime execution validation on your machine/GPU.
+
+---
+
+## 9) Exact run commands (stable workflow)
+
+Terminal A (backend):
+
+```powershell
+cd C:\CodeData\AutoMangaPanelCreator\backend
+.\.venv\Scripts\activate
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+Terminal B (frontend):
+
+```powershell
+cd C:\CodeData\AutoMangaPanelCreator\frontend
+npm run dev
+```
+
+Health test (Terminal C):
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/health
+```
+
+---
+
+## 10) API quick payload references
+
+### Create character
+
+`POST /create-character` JSON:
+
+```json
+{
+  "character_name": "Tour",
+  "prompt": "young swordsman, manga ink style, dynamic pose",
+  "negative_prompt": "",
+  "seed": 1234,
+  "selected_indices": [0, 1, 2, 3]
+}
+```
+
+### Generate with character
+
+`POST /generate-with-character` JSON:
+
+```json
+{
+  "prompt": "Tour is fighting an enemy in a destroyed city",
+  "character_name": "Tour",
+  "negative_prompt": "",
+  "seed": 42,
+  "num_images": 4,
+  "guidance_scale": 7.0,
+  "num_inference_steps": 35,
+  "lora_scale": 0.9
+}
+```
+
+### Generate with reference
+
+`POST /generate-with-reference` multipart fields:
+
+- `prompt`: text
+- `reference_image`: file
+- `character_name`: optional
+- `negative_prompt`: optional
+- `control_mode`: `canny|openpose|depth`
+- `strictness`: float (e.g. `0.75`)
+- `num_images`: int
+
+---
+
+## 11) Output/storage paths
+
+- Character images:
+  - `backend/storage/characters/<character-slug>/...png`
+- Generated outputs:
+  - `backend/storage/outputs/...png`
+- Character LoRA outputs:
+  - `backend/storage/lora/characters/<character-slug>/pytorch_lora_weights.safetensors`
+- DB:
+  - `backend/storage/characters.db`
+
+Static serving path:
+
+- backend exposes `backend/storage/*` via `/storage/*`
+
+---
+
+## 12) Suggested next work plan (priority order)
+
+1. **Runtime validation pass**
+   - Execute one request on each major endpoint and confirm output files + response times.
+
+2. **Model loading resilience**
+   - Add explicit startup checks, structured errors for missing model downloads, and timeout handling.
+
+3. **Training orchestration**
+   - Replace thread/subprocess with queue worker (RQ/Celery/Arq).
+   - Persist job records to DB for restart safety.
+
+4. **Security and dependency maintenance**
+   - Upgrade `next` and re-run audit.
+   - Pin torch wheels to CUDA-specific versions if needed.
+
+5. **Character memory improvements**
+   - Populate `embedding_vector` using CLIP embeddings.
+   - Improve character resolution (fuzzy/name alias support).
+
+6. **UX improvements**
+   - Add job polling UI for LoRA training status
+   - Add generated history gallery and “best image” feedback capture
+
+7. **Production hardening**
+   - Add auth, per-user projects, rate limits, request logging, and storage abstraction.
+
+---
+
+## 13) Troubleshooting quick notes
+
+- If `Invoke-RestMethod` fails:
+  - Ensure backend terminal is still running and not exited.
+  - Use `http://127.0.0.1:8000/health` (not `0.0.0.0`).
+
+- If first generation is slow:
+  - It is often model download + warmup.
+
+- If GPU memory errors appear:
+  - Reduce `num_images`, lower steps, keep CPU offload enabled.
+
+- If character LoRA not applied:
+  - Check training job status via `/training-jobs/{job_id}`.
+  - Confirm safetensors file exists in character LoRA folder.
+
+---
+
+## 14) Bottom-line current status
+
+The project is now in a **functional MVP setup state**:
+
+- Full stack scaffold is implemented.
+- Backend and frontend boot correctly.
+- Health/docs are reachable.
+- Core architecture for SDXL + LoRA + ControlNet + memory is in place.
+
+Next major milestone is **full runtime E2E validation** of generation + training loops with real prompts/images on your machine.
